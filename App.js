@@ -211,7 +211,8 @@ const TIPS = {
     points: [
       'Viagem: indica km, consumo e preço e vês logo o custo.',
       'Mensal: regista cada abastecimento (com os km do carro) e vês logo o gasto até ao momento.',
-      'Histórico: guarda os cálculos para ver mais tarde.',
+      'Histórico: guarda os cálculos e mostra a média dos últimos meses.',
+      'Marca “Enchi até ao topo” nos abastecimentos para um consumo exato, mesmo sem encher sempre.',
     ],
   },
   goals: {
@@ -433,6 +434,35 @@ const debtSentence = (r, st, perText) => {
   return income ? `${who} paga-me ${amt} ${perText}` : `Pago ${amt} ${perText} a ${who}`;
 };
 
+// Consumo exato entre o 1.º e o último depósito cheio (método "tanque a tanque"): só conta se houver 2+ cheios com km
+const computeFullTankConsumption = (refs) => {
+  const fulls = (refs || []).map((r, i) => ({ r, i })).filter((x) => x.r.full && x.r.km);
+  if (fulls.length < 2) return null;
+  const first = fulls[0], last = fulls[fulls.length - 1];
+  if (last.r.km <= first.r.km) return null;
+  let liters = 0;
+  for (let i = first.i + 1; i <= last.i; i++) liters += refs[i].price > 0 ? refs[i].amount / refs[i].price : 0;
+  const km = last.r.km - first.r.km;
+  return liters > 0 ? { cons: (liters / km) * 100, km, liters } : null;
+};
+
+// Média dos últimos meses guardados: soma litros e km (o nível do depósito entre meses compensa-se)
+const computeHistoryAverage = (history, n = 3) => {
+  const recs = (history || []).filter((h) => h.mode !== 'trip' && h.km > 0 && h.liters > 0).slice(0, n);
+  if (!recs.length) return null;
+  const km = recs.reduce((sum, h) => sum + h.km, 0);
+  const liters = recs.reduce((sum, h) => sum + h.liters, 0);
+  const cost = recs.reduce((sum, h) => sum + h.cost, 0);
+  const days = recs.reduce((sum, h) => sum + (h.days || 0), 0);
+  const allDays = recs.every((h) => h.days > 0);
+  return {
+    count: recs.length, km, liters, cost,
+    cons: (liters / km) * 100,
+    costPerKm: cost / km,
+    perMonth: allDays && days > 0 ? (cost / days) * (365 / 12) : cost / recs.length,
+  };
+};
+
 const BACKUP_VERSION = 1;
 
 // Lê e valida o texto de uma cópia de segurança; devolve os dados já prontos a aplicar
@@ -574,6 +604,7 @@ function MainScreen() {
   const [refuelAmount, setRefuelAmount] = useState('');
   const [refuelKm, setRefuelKm] = useState('');
   const [fuelDetailId, setFuelDetailId] = useState(null);
+  const [refuelFull, setRefuelFull] = useState(false);
   const [refuelDetailId, setRefuelDetailId] = useState(null);
   const [refuelDateStr, setRefuelDateStr] = useState('');
   const [fuelEndKm, setFuelEndKm] = useState('');
@@ -1103,6 +1134,22 @@ function MainScreen() {
 
   const fuelCalcValid = !!fuelCalc && !fuelCalc.error;
 
+  // Consumo exato dos depósitos cheios e média dos últimos meses
+  const fullTank = useMemo(() => computeFullTankConsumption(fuel.refuels), [fuel.refuels]);
+  const histAvg = useMemo(() => computeHistoryAverage(fuel.history, 3), [fuel.history]);
+  const fmt1 = (v) => v.toFixed(1).replace('.', ',');
+  // Consumo de referência: primeiro o dos depósitos cheios, depois a média do histórico
+  const fuelRefCons = fullTank ? { cons: fullTank.cons, source: 'full' } : histAvg ? { cons: histAvg.cons, source: 'hist' } : null;
+  let fuelEst = null, fuelWarn = null;
+  if (fuelCalcValid && fuelRefCons) {
+    const avgP = fuelCalc.avgPrice || toNum(fuel.price);
+    if (avgP) fuelEst = { cost: (fuelCalc.km * fuelRefCons.cons / 100) * avgP, avgP };
+    const dev = (fuelCalc.consumption - fuelRefCons.cons) / fuelRefCons.cons;
+    if (Math.abs(dev) > 0.15) {
+      fuelWarn = `O consumo deste mês (${fmt1(fuelCalc.consumption)} L/100 km) está ${Math.round(Math.abs(dev) * 100)}% ${dev > 0 ? 'acima' : 'abaixo'} do normal (${fmt1(fuelRefCons.cons)}). Pode estar influenciado pelo nível do depósito no início ou no fim do mês.`;
+    }
+  }
+
   // Prévia ao vivo: gastos feitos até agora (antes de concluir o mês)
   const fuelSoFar = useMemo(() => {
     const refs = fuel.refuels || [];
@@ -1153,6 +1200,7 @@ function MainScreen() {
   const openFuelModal = () => {
     setRefuelAmount('');
     setRefuelKm('');
+    setRefuelFull(false);
     setRefuelDateStr(formatDateOnly(Date.now()));
     setFuelEndKm('');
     setTripKm('');
@@ -1182,10 +1230,11 @@ function MainScreen() {
     const today = new Date();
     const isToday = chosen.getFullYear() === today.getFullYear() && chosen.getMonth() === today.getMonth() && chosen.getDate() === today.getDate();
     const dateTs = isToday ? Date.now() : new Date(chosen.getFullYear(), chosen.getMonth(), chosen.getDate(), 12, 0, 0).getTime();
-    const rec = { id: `fuel-${Date.now()}`, date: dateTs, dateOnly: !isToday, amount, price, km };
+    const rec = { id: `fuel-${Date.now()}`, date: dateTs, dateOnly: !isToday, amount, price, km, full: refuelFull };
     setFuel((prev) => ({ ...prev, refuels: [...prev.refuels, rec].sort((x, y) => x.date - y.date) }));
     setRefuelAmount('');
     setRefuelKm('');
+    setRefuelFull(false);
     setRefuelDateStr(formatDateOnly(Date.now()));
     showSnackbar('Abastecimento registado!');
   };
@@ -1269,7 +1318,8 @@ function MainScreen() {
         km: c.km, liters: c.liters, cost: c.cost, consumption: c.consumption, costPerKm: c.costPerKm,
         days: c.days, perDay: c.perDay, perMonth: c.perMonth, refuelCount: c.refuelCount,
         price: c.liters > 0 ? c.cost / c.liters : null,
-        refuels: (fuel.refuels || []).map((r) => ({ id: r.id, date: r.date, dateOnly: !!r.dateOnly, amount: r.amount, price: r.price, km: r.km || null })),
+        fullCons: fullTank ? fullTank.cons : null,
+        refuels: (fuel.refuels || []).map((r) => ({ id: r.id, date: r.date, dateOnly: !!r.dateOnly, amount: r.amount, price: r.price, km: r.km || null, full: !!r.full })),
       };
       setFuel((prev) => ({ ...prev, history: [record, ...(prev.history || [])], refuels: [], initialKm: String(c.kmEnd), initialDate: fuelEndDate || prev.initialDate }));
       setFuelEndKm('');
@@ -2506,6 +2556,7 @@ function MainScreen() {
             {row('Preço por litro', `${formatCurrency(r.price)}/L`)}
             {row('Litros abastecidos', formatLiters(r.liters))}
             {row('Combustível', fuel.type === 'diesel' ? 'Gasóleo' : 'Gasolina')}
+            {row('Depósito', r.full ? 'Cheio ✔' : 'Parcial')}
 
             <Text style={styles.fuelDetailSection}>Carro</Text>
             {row('Km do carro', r.km ? formatKm(r.km) : 'Não indicados')}
@@ -2590,6 +2641,7 @@ function MainScreen() {
                 {h.liters ? row('Litros abastecidos', formatLiters(h.liters)) : null}
                 {avgPrice ? row('Preço médio por litro', `${formatCurrency(avgPrice)}/L`) : null}
                 {row('Consumo médio', `${h.consumption.toFixed(1).replace('.', ',')} L/100 km`)}
+                {h.fullCons ? row('Consumo exato (cheios)', `${h.fullCons.toFixed(1).replace('.', ',')} L/100 km`) : null}
                 {row('Custo por km', formatCurrencyPrecise(h.costPerKm))}
 
                 <Text style={styles.fuelDetailSection}>Gasto</Text>
@@ -2602,7 +2654,7 @@ function MainScreen() {
                   <View key={r.id} style={styles.fuelDetailRefuel}>
                     <View style={{ flex: 1 }}>
                       <Text style={styles.fuelRefuelTitle}>{formatCurrency(r.amount)} · {formatLiters(r.liters)}</Text>
-                      <Text style={styles.fuelRefuelSub}>{r.dateOnly ? formatDateOnly(r.date) : formatFullDate(r.date)} · {formatCurrency(r.price)}/L</Text>
+                      <Text style={styles.fuelRefuelSub}>{r.dateOnly ? formatDateOnly(r.date) : formatFullDate(r.date)} · {formatCurrency(r.price)}/L{r.full ? ' · cheio' : ''}</Text>
                       {r.km ? <Text style={styles.fuelRefuelKm}>{formatKm(r.km)}{r.dist ? ` · +${formatKm(r.dist)} · ${r.cons.toFixed(1).replace('.', ',')} L/100km` : ''}</Text> : null}
                     </View>
                   </View>
@@ -3014,6 +3066,21 @@ function MainScreen() {
                     </View>
                   ) : (
                     <View style={{ marginTop: 16, gap: 10 }}>
+                      {histAvg && histAvg.count >= 2 && (
+                        <View style={styles.fuelEstCard}>
+                          <Text style={styles.fuelEstTitle}>Média dos últimos {histAvg.count} meses</Text>
+                          <View style={styles.fuelStatGrid}>
+                            {[
+                              ['Consumo', `${fmt1(histAvg.cons)} L/100`],
+                              ['Custo por km', formatCurrencyPrecise(histAvg.costPerKm)],
+                              ['Gasto por mês', formatCurrency(histAvg.perMonth)],
+                            ].map(([label, value]) => (
+                              <View key={label} style={styles.fuelStat}><Text style={styles.fuelStatLabel}>{label}</Text><Text style={styles.fuelStatValue} numberOfLines={1}>{value}</Text></View>
+                            ))}
+                          </View>
+                          <Text style={styles.fuelHint}>Soma vários meses seguidos, por isso o nível do depósito no início e no fim de cada mês quase não influencia.</Text>
+                        </View>
+                      )}
                       {fuel.history.map((h) => (
                         <TouchableOpacity key={h.id} style={styles.goalCard} activeOpacity={0.85} onPress={() => setFuelDetailId(h.id)}>
                           <View style={styles.goalHeaderRow}>
@@ -3080,6 +3147,13 @@ function MainScreen() {
                       <View style={{ flex: 1 }}><Text style={styles.splitInputSubLabel}>Km do carro agora</Text><TextInput value={refuelKm} onChangeText={setRefuelKm} placeholder="Ex: 85240" placeholderTextColor={COLORS.textSecondary} keyboardType="number-pad" style={styles.input} /></View>
                       <View style={{ flex: 1 }}><Text style={styles.splitInputSubLabel}>Dia</Text>{renderDateField(refuelDateStr, () => openDatePicker('refuel'), 'Escolher dia')}</View>
                     </View>
+                    <View style={styles.budgetSwitchRow}>
+                      <View style={{ flex: 1 }}>
+                        <Text style={styles.budgetSwitchTitle}>Enchi até ao topo</Text>
+                        <Text style={styles.fixedSub}>Com 2 ou mais depósitos cheios (e os km), o consumo fica exato.</Text>
+                      </View>
+                      <Switch value={refuelFull} onValueChange={setRefuelFull} trackColor={{ false: COLORS.border, true: COLORS.primary }} thumbColor="#FFF" />
+                    </View>
                     <TouchableOpacity style={[styles.saveBtn, { marginTop: 14 }]} onPress={addRefuel}><Text style={styles.saveBtnText}>Registar abastecimento</Text></TouchableOpacity>
 
                     {fuelRefuelRows.length > 0 && (
@@ -3088,7 +3162,7 @@ function MainScreen() {
                           <TouchableOpacity key={r.id} style={styles.fuelRefuelRow} activeOpacity={0.8} onPress={() => setRefuelDetailId(r.id)}>
                             <View style={{ flex: 1 }}>
                               <Text style={styles.fuelRefuelTitle}>{formatCurrency(r.amount)} · {formatLiters(r.liters)}</Text>
-                              <Text style={styles.fuelRefuelSub}>{r.dateOnly ? formatDateOnly(r.date) : formatFullDate(r.date)} · {formatCurrency(r.price)}/L</Text>
+                              <Text style={styles.fuelRefuelSub}>{r.dateOnly ? formatDateOnly(r.date) : formatFullDate(r.date)} · {formatCurrency(r.price)}/L{r.full ? ' · cheio' : ''}</Text>
                               {r.km ? (
                                 <Text style={styles.fuelRefuelKm}>{formatKm(r.km)}{r.dist ? ` · +${formatKm(r.dist)} desde o anterior · ${r.cons.toFixed(1).replace('.', ',')} L/100km` : ''}</Text>
                               ) : null}
@@ -3111,6 +3185,7 @@ function MainScreen() {
                             fuelSoFar.avgPrice !== null ? ['Preço médio', `${formatCurrency(fuelSoFar.avgPrice)}/L`] : null,
                             fuelSoFar.km !== null ? ['Km feitos', formatKm(fuelSoFar.km)] : null,
                             fuelSoFar.consumption !== null ? ['Consumo', `${fuelSoFar.consumption.toFixed(1).replace('.', ',')} L/100`] : null,
+                            fullTank ? ['Consumo exato', `${fullTank.cons.toFixed(1).replace('.', ',')} L/100`] : null,
                             fuelSoFar.costPerKm !== null ? ['Custo por km', formatCurrencyPrecise(fuelSoFar.costPerKm)] : null,
                             fuelSoFar.perDay !== null ? ['Gasto por dia', formatCurrency(fuelSoFar.perDay)] : null,
                             fuelSoFar.projection !== null ? ['Estimativa do mês', formatCurrency(fuelSoFar.projection)] : null,
@@ -3138,12 +3213,29 @@ function MainScreen() {
                           {fuelCalc.kmDay !== null && resultRow('Km por dia', formatKm(fuelCalc.kmDay))}
                           {resultRow('Consumo médio', `${fuelCalc.consumption.toFixed(1).replace('.', ',')} L/100km`)}
                           {resultRow('Custo por km', formatCurrencyPrecise(fuelCalc.costPerKm))}
-                          {resultRow('Gasto no período', formatCurrency(fuelCalc.cost))}
+                          {resultRow('Pago no período', formatCurrency(fuelCalc.cost))}
                           {fuelCalc.perDay !== null && resultRow('Gasto por dia', formatCurrency(fuelCalc.perDay))}
                           {fuelCalc.perMonth !== null && resultRow('Gasto estimado por mês', formatCurrency(fuelCalc.perMonth), true)}
                         </View>
+
                       )}
                     </View>
+
+                    {fuelCalcValid && (
+                      <View style={styles.fuelEstCard}>
+                        <Text style={styles.fuelEstTitle}>Estimativa pelos km</Text>
+                        {fuelEst ? (
+                          <>
+                            <Text style={[styles.fuelEstValue, { color: greenText }]}>{formatCurrency(fuelEst.cost)}</Text>
+                            <Text style={styles.fuelHint}>{fuelRefCons.source === 'full' ? `Com o consumo exato dos teus depósitos cheios (${fmt1(fuelRefCons.cons)} L/100 km)` : `Com a média dos últimos ${histAvg.count} ${histAvg.count === 1 ? 'mês' : 'meses'} (${fmt1(fuelRefCons.cons)} L/100 km)`} e o preço médio de {formatCurrency(fuelEst.avgP)}/L.</Text>
+                          </>
+                        ) : (
+                          <Text style={styles.fuelHint}>Marca “Enchi até ao topo” em 2 ou mais abastecimentos (com os km), ou guarda mais meses, para teres esta estimativa.</Text>
+                        )}
+                        {fuelWarn ? <Text style={styles.fuelWarn}>{fuelWarn}</Text> : null}
+                        <Text style={styles.fuelHint}>O que pagaste é exato. O consumo e o custo por km são estimativas quando o depósito não estava cheio no início e no fim.</Text>
+                      </View>
+                    )}
                   </>
                 )}
 
@@ -3924,6 +4016,10 @@ const getStyles = (COLORS, isDarkMode, windowHeight = 800) => StyleSheet.create(
   guideRowIcon: { width: 42, height: 42, borderRadius: 13, backgroundColor: COLORS.background, borderWidth: 1, borderColor: COLORS.border, alignItems: 'center', justifyContent: 'center' },
   guideRowTitle: { fontSize: 15, fontWeight: '600', color: COLORS.textPrimary },
   guideRowSub: { fontSize: 12, color: COLORS.textSecondary, marginTop: 1 },
+  fuelEstCard: { marginTop: 14, padding: 16, borderRadius: 18, backgroundColor: COLORS.background, borderWidth: 1, borderColor: COLORS.border },
+  fuelEstTitle: { fontSize: 12, fontWeight: '700', color: COLORS.textSecondary, textTransform: 'uppercase', letterSpacing: 0.5 },
+  fuelEstValue: { fontSize: 28, fontWeight: '800', marginTop: 2 },
+  fuelWarn: { fontSize: 12, fontWeight: '600', color: COLORS.expense, marginTop: 8, lineHeight: 17 },
   fuelCardHint: { flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 2, marginTop: 8 },
   fuelDetailSection: { fontSize: 12, fontWeight: '700', color: COLORS.textSecondary, textTransform: 'uppercase', letterSpacing: 0.5, marginTop: 16, marginBottom: 4 },
   fuelDetailRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingVertical: 8, borderBottomWidth: 1, borderBottomColor: COLORS.border },
